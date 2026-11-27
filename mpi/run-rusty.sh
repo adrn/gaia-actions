@@ -2,12 +2,13 @@
 #SBATCH -J actions
 #SBATCH -o logs/actions.o%j
 #SBATCH -e logs/actions.e%j
-#SBATCH -N 6
+#SBATCH -N 12
 #SBATCH -t 36:00:00
 #SBATCH -p cca
-#SBATCH --constraint=rome
+# --constraint=rome
 
 cd /mnt/ceph/users/apricewhelan/projects/gaia-actions/scripts
+source ~/.zshrc
 source ../.venv/bin/activate
 
 date
@@ -38,10 +39,14 @@ date
 #     --dist-col=r_med_geo_kpc
 
 # 2026-07-24
-mpirun python -m mpi4py.futures compute_actions_agama.py -v --mpi \
-      -f ~/data/Gaia/DR3/dr3-rv-all-partial.fits \
-      --id-col=source_id \
-      --n-error-samples=16 \
-      -o
+# mpirun python -m mpi4py.futures compute_actions_agama.py -v --mpi \
+#       -f ~/data/Gaia/DR3/dr3-rv-all-partial.fits \
+#       --id-col=source_id \
+#       --n-error-samples=16 \
+#       -o
 
-date
+# DR4: gala Staeckel fudge, MilkyWayPotential v2. Rerun without -o to resume.
+# -m mpi4py.futures: rank 0 runs the script, all other ranks are pool workers.
+mpirun .venv/bin/python -m mpi4py.futures scripts/compute_actions.py -v --mpi \
+    -f "/mnt/ceph/users/gaia/dr4/GaiaSourceWithRv/data/region=*/sector_*/*.parquet"
+
