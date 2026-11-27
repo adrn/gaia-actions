@@ -1,367 +1,382 @@
-# Standard library
-import os
-
-os.environ["OMP_NUM_THREADS"] = "1"
+import contextlib
+import glob
+import itertools
+import json
 import logging
+import os
 import pathlib
-import pickle
-import sys
+from concurrent.futures import FIRST_COMPLETED, wait
 
-# Third-party
 from astropy.utils import iers
 
 iers.conf.auto_download = False
-import astropy.table as at
 import astropy.coordinates as coord
+import astropy.table as at
 import astropy.units as u
-import numpy as np
-import h5py
-from pyia import GaiaData
-
+import gala
 import gala.dynamics as gd
 import gala.integrate as gi
 import gala.potential as gp
-from schwimmbad.utils import batch_tasks
-from staeckel_helper import find_actions_staeckel
+import h5py
+import numpy as np
+from pyia import GaiaData
 
 logger = logging.getLogger(__name__)
 logging.basicConfig()
 
-# Used in worker_o2gf
-integrate_time = 25.0 * u.Gyr  # HACK: hardcoded! ~100 orbital periods
-Nmax = 8  # for find_actions
 
+def batch_worker(
+    source_data_idx,
+    source_tbl,
+    data_model,
+    gala_potential,
+    galcen_frame,
+    catalog_cache_file,
+    samples_cache_file,
+    colnames,
+    rng,
+):
+    if len(data_model["xyz"]["shape"]) > 2:
+        N_error_samples = data_model["xyz"]["shape"][1] - 1
+    else:
+        N_error_samples = 0
 
-def worker_o2gf(task):
-    (
-        (i, j),
-        idx,
-        galcen,
-        meta,
-        potential,
-        frame,
-        cache_file,
-        id_colname,
-        ids,
-    ) = task
-    ids = ids[idx]
-    galcen = galcen[idx]
+    g = GaiaData(
+        source_tbl,
+        distance_colname=colnames["dist"],
+        distance_error_colname=colnames["dist_err"],
+        radial_velocity_colname=colnames["rv"],
+        radial_velocity_error_colname=colnames["rv_err"],
+    )
 
-    w0 = gd.PhaseSpacePosition(galcen.cartesian)
-    H = gp.Hamiltonian(potential, frame)
-    static_frame = gp.StaticFrame(H.units)
+    H = gp.Hamiltonian(gala_potential)
 
-    logger.debug(f"Worker {i}-{j}: running {j-i} tasks now")
+    logger.debug(f"Worker running {len(source_data_idx)} tasks now")
 
-    # Set up data containers:
-    all_data = {}
-    for k, info in meta.items():
-        if k == id_colname:
-            all_data[k] = ids
+    # Set up data containers for this worker:
+    batch_data = {}
+    for k, info in data_model.items():
+        shape = (len(source_data_idx),) + info["shape"][1:]
+        fill_val = info.get("fillvalue", np.nan)
+        batch_data[k] = np.full(shape, fill_val if fill_val is not None else -1).astype(
+            info.get("dtype", "f8")
+        )
+
+    for n, i in enumerate(source_data_idx):
+        batch_data[colnames["id"]][n] = getattr(g, colnames["id"])[n]
+
+        if N_error_samples > 0:
+            g_samples = g[n].get_error_samples(size=N_error_samples, rng=rng)
+
+            # TODO: workaround because distance errors can be big and lead to negative
+            # distance values that aren't being handled, for some reason, in
+            # get_distance()
+            _dist = getattr(g_samples, g_samples.distance_colname)
+            _dist[_dist < 0] = np.nan
+            setattr(g_samples, g_samples.distance_colname, _dist)
+
+            c_mean = g[n].get_skycoord()
+            c_n = g_samples.get_skycoord()
+            c_n = coord.concatenate((c_mean, c_n[0]))
         else:
-            shape = (len(ids),) + info["shape"][1:]
-            all_data[k] = np.full(shape, np.nan)
+            c_n = g[n].get_skycoord()
 
-    for n in range(len(galcen)):
-        all_data[id_colname][n] = ids[n]
-        all_data["xyz"][n] = galcen.data.xyz[:, n].to_value(meta["xyz"]["unit"])
-        all_data["vxyz"][n] = galcen.velocity.d_xyz[:, n].to_value(meta["vxyz"]["unit"])
+        # Returned objects have shape (1, 1 + N_error_samples) - the 0th element values
+        # along axis 1 are the catalog values and all other values are error samples
+        galcen = c_n.transform_to(galcen_frame)
+        w0 = gd.PhaseSpacePosition(galcen.cartesian)
 
-        try:
-            orbit = H.integrate_orbit(
-                w0[n],
-                dt=0.5 * u.Myr,
-                t1=0 * u.Myr,
-                t2=integrate_time,
-                Integrator=gi.DOPRI853Integrator,
+        xv = w0.w(gala_potential.units).T  # shape (N, 6)
+        bad_mean = np.any(~np.isfinite(xv[0]))
+        good_xv_mask = np.all(np.isfinite(xv), axis=1)
+        if bad_mean:
+            logger.debug(
+                f"Failed to compute xyz, vxyz for catalog value for source {i}"
             )
-            orbit = orbit.to_frame(static_frame)
-        except Exception as e:
-            logger.error(f"Failed to integrate orbit {i+n}\n{str(e)}")
+            batch_data["flags"][n] = 2**0
+            continue
+        if not np.any(good_xv_mask):
+            logger.debug(f"All xyz, vxyz for error samples are bad values {i}")
+            batch_data["flags"][n] = 2**0
             continue
 
-        # Compute actions / frequencies / angles
+        batch_data["xyz"][n] = galcen.data.xyz.to_value(data_model["xyz"]["unit"]).T
+        batch_data["vxyz"][n] = galcen.velocity.d_xyz.to_value(
+            data_model["vxyz"]["unit"]
+        ).T
+        batch_data["flags"][n] = 0
+
+        # First pass (local focal length) only sets the orbit integration time
         try:
-            res = gd.find_actions_o2gf(orbit, N_max=Nmax)
-            all_data["actions"][n] = res["actions"].to_value(meta["actions"]["unit"])
-            all_data["angles"][n] = res["angles"].to_value(meta["angles"]["unit"])
-            all_data["freqs"][n] = res["freqs"].to_value(meta["freqs"]["unit"])
+            aaf = gd.find_actions_staeckel_fudge(gala_potential, w0[good_xv_mask])
         except Exception as e:
-            logger.error(f"Failed to run find actions for orbit {i+n}\n{str(e)}")
-
-        # Lz and E
-        try:
-            L = orbit.angular_momentum()
-            all_data["L"][n] = np.mean(L, axis=1).to_value(meta["L"]["unit"])
-            all_data["E"][n] = np.mean(orbit.energy().to_value(meta["E"]["unit"]))
-        except Exception as e:
-            logger.error(f"Failed to compute E Lz for orbit {i+n}\n{e}")
-            L = np.full(orbit.xyz.shape, np.nan)
-
-        # Other various things:
-        try:
-            rper = orbit.pericenter(approximate=True).to_value(meta["r_per"]["unit"])
-            rapo = orbit.apocenter(approximate=True).to_value(meta["r_apo"]["unit"])
-
-            vcirc = potential.circular_velocity(orbit.xyz)
-            all_data["R_guide"][n] = np.abs(
-                np.nanmean(L[2] / vcirc).to_value(meta["R_guide"]["unit"])
-            )
-            all_data["z_max"][n] = orbit.zmax(approximate=True).to_value(
-                meta["z_max"]["unit"]
-            )
-            all_data["r_per"][n] = rper
-            all_data["r_apo"][n] = rapo
-            all_data["ecc"][n] = (rapo - rper) / (rapo + rper)
-        except Exception as e:
-            logger.error(f"Failed to compute zmax peri apo for orbit {i+n}\n{e}")
-
-    return idx, cache_file, all_data
-
-
-def worker_staeckel(task):
-    (
-        (i, j),
-        idx,
-        galcen,
-        meta,
-        potential,
-        frame,
-        cache_file,
-        id_colname,
-        ids,
-    ) = task
-    ids = ids[idx]
-    galcen = galcen[idx]
-
-    w0 = gd.PhaseSpacePosition(galcen.cartesian)
-    H = gp.Hamiltonian(potential, frame)
-    static_frame = gp.StaticFrame(H.units)
-
-    logger.debug(f"Worker {i}-{j}: running {j-i} tasks now")
-
-    # Set up data containers:
-    all_data = {}
-    for k, info in meta.items():
-        if k == id_colname:
-            all_data[k] = ids
-        else:
-            shape = (len(ids),) + info["shape"][1:]
-            all_data[k] = np.full(shape, np.nan)
-
-    for n in range(len(galcen)):
-        all_data[id_colname][n] = ids[n]
-        all_data["xyz"][n] = galcen.data.xyz[:, n].to_value(meta["xyz"]["unit"])
-        all_data["vxyz"][n] = galcen.velocity.d_xyz[:, n].to_value(meta["vxyz"]["unit"])
-
-        try:
-            aaf = find_actions_staeckel(H.potential, w0[n])[0]
-        except Exception as e:
-            logger.error(f"Failed to pre-compute actions {i}\n{str(e)}")
+            logger.debug(f"Failed to compute actions {i}\n{str(e)}")
+            batch_data["flags"][n] = 2**1
             continue
 
-        T = 4 * np.abs(2 * np.pi / np.nanmin(aaf["freqs"])).to(u.Gyr)
-        if np.isnan(T):  # HACK:
-            T = 10 * u.Gyr
-            
+        # Note: 4 is a magic number, so is 32 Gyr. Unbound samples have NaN freqs.
+        T = min(
+            4 * np.nanmax(np.abs(2 * np.pi * u.rad / aaf["freqs"]).to(u.Gyr)),
+            32 * u.Gyr,
+        )
         try:
             orbit = H.integrate_orbit(
-                w0[n],
+                w0[good_xv_mask],
                 dt=0.5 * u.Myr,
                 t1=0 * u.Myr,
                 t2=T,
-                Integrator=gi.DOPRI853Integrator,
+                Integrator=gi.LeapfrogIntegrator,
             )
-            orbit = orbit.to_frame(static_frame)
+            if len(orbit.shape) < 2:
+                orbit = orbit[:, None]
+            # orbit = orbit.to_frame(static_frame)
         except Exception as e:
-            logger.error(f"Failed to integrate orbit {i+n}\n{str(e)}")
+            logger.debug(f"Failed to integrate orbit {i + n}\n{str(e)}")
+            batch_data["flags"][n] = 2**2
             continue
 
-        # Compute actions / frequencies / angles
+        # Actions at w0, with the focal length from the median along each orbit
         try:
-            res = find_actions_staeckel(H.potential, orbit)[0]
-
-            all_data["actions"][n] = res["actions"].to_value(meta["actions"]["unit"])
-            all_data["angles"][n] = res["angles"].to_value(meta["angles"]["unit"])
-            all_data["freqs"][n] = res["freqs"].to_value(
-                meta["freqs"]["unit"], u.dimensionless_angles()
+            delta = gd.get_staeckel_fudge_delta(gala_potential, orbit)
+            aaf = gd.find_actions_staeckel_fudge(
+                gala_potential, w0[good_xv_mask], delta=delta
             )
         except Exception as e:
-            logger.error(f"Failed to compute mean actions {i+n}\n{str(e)}")
+            logger.debug(f"Failed to compute actions {i}\n{str(e)}")
+            batch_data["flags"][n] = 2**1
+            continue
+
+        # Order is (R, phi, z); bad samples stay NaN
+        aaf_shape = (len(c_n), 3)
+        act = np.full(aaf_shape, np.nan) * aaf["actions"].unit
+        ang = np.full(aaf_shape, np.nan) * aaf["angles"].unit
+        freq = np.full(aaf_shape, np.nan) * aaf["freqs"].unit
+        act[good_xv_mask] = aaf["actions"]
+        ang[good_xv_mask] = aaf["angles"]
+        freq[good_xv_mask] = aaf["freqs"]
+
+        batch_data["actions"][n] = np.squeeze(
+            act.to_value(data_model["actions"]["unit"])
+        )
+        batch_data["angles"][n] = np.squeeze(ang.to_value(data_model["angles"]["unit"]))
+        batch_data["freqs"][n] = np.squeeze(freq.to_value(data_model["freqs"]["unit"]))
+
+        # L and E
+        L = np.full((3, len(c_n)), np.nan)
+        E = np.full((len(c_n),), np.nan)
+        try:
+            L[:, good_xv_mask] = np.mean(
+                orbit.angular_momentum().to_value(data_model["L"]["unit"]), axis=1
+            )
+            E[good_xv_mask] = np.mean(
+                orbit.energy().to_value(data_model["E"]["unit"]), axis=0
+            )
+        except Exception as e:
+            logger.debug(f"Failed to compute E Lz for orbit {i + n}\n{e}")
+            batch_data["flags"][n] = 2**4
+        batch_data["L"][n] = np.squeeze(L.T)
+        batch_data["E"][n] = np.squeeze(E)
 
         # Other various things:
+        zmax = np.full((len(c_n),), np.nan)
+        rper = np.full((len(c_n),), np.nan)
+        rapo = np.full((len(c_n),), np.nan)
+        ecc = np.full((len(c_n),), np.nan)
         try:
-            rper = orbit.pericenter(approximate=True).to_value(meta["r_per"]["unit"])
-            rapo = orbit.apocenter(approximate=True).to_value(meta["r_apo"]["unit"])
-
-            all_data["z_max"][n] = orbit.zmax(approximate=True).to_value(
-                meta["z_max"]["unit"]
+            batch_data["R_guide"][n] = np.squeeze(
+                w0.guiding_radius(gala_potential).to_value(
+                    data_model["R_guide"]["unit"]
+                )
             )
-            all_data["r_per"][n] = rper
-            all_data["r_apo"][n] = rapo
-            all_data["ecc"][n] = (rapo - rper) / (rapo + rper)
+
+            zmax[good_xv_mask] = orbit.zmax(approximate=True).to_value(
+                data_model["z_max"]["unit"]
+            )
+            rper[good_xv_mask] = orbit.pericenter(approximate=True).to_value(
+                data_model["r_per"]["unit"]
+            )
+            rapo[good_xv_mask] = orbit.apocenter(approximate=True).to_value(
+                data_model["r_apo"]["unit"]
+            )
+            ecc = (rapo - rper) / (rapo + rper)
         except Exception as e:
-            logger.error(f"Failed to compute zmax peri apo for orbit {i+n}\n{e}")
+            logger.debug(f"Failed to compute zmax peri apo for orbit {i + n}\n{e}")
+            batch_data["flags"][n] += 2**3
 
-        # Lz and E
-        try:
-            all_data["L"][n] = orbit.angular_momentum()[:, 0].to_value(meta["L"]["unit"])
-            all_data["E"][n] = orbit.energy()[0].to_value(meta["E"]["unit"])
-        except Exception as e:
-            logger.error(f"Failed to compute E Lz for orbit {i+n}\n{e}")
+        batch_data["z_max"][n] = np.squeeze(zmax)
+        batch_data["r_per"][n] = np.squeeze(rper)
+        batch_data["r_apo"][n] = np.squeeze(rapo)
+        batch_data["ecc"][n] = np.squeeze(ecc)
 
-    return idx, cache_file, all_data
-
-
-def callback(res):
-    idx, cache_file, all_data = res
-
-    logger.debug(f"Writing block {idx[0]}-{idx[-1]} to cache file")
-    with h5py.File(cache_file, "r+") as f:
-        for k in all_data:
-            f[k][idx] = all_data[k]
+    return {
+        "data": batch_data,
+        "catalog_cache_file": catalog_cache_file,
+        "samples_cache_file": samples_cache_file,
+        "idx": source_data_idx,
+    }
 
 
-def main(
-    pool,
+def batch_callback(future):
+    if hasattr(future, "result"):
+        result = future.result()
+    else:
+        result = future
+
+    idx = result["idx"]
+    data = result["data"]
+    col_order = list(data.keys())
+    has_samples = result["samples_cache_file"] is not None
+
+    logger.debug(f"Writing block {idx[0]}-{idx[-1]} to cache file(s)")
+
+    # Write catalog values
+    with h5py.File(result["catalog_cache_file"], "r+") as f:
+        f.attrs["col_order"] = col_order
+        for k in data:
+            if has_samples and data[k].ndim >= 2:
+                # Take catalog value (index 0 along sample axis)
+                f[k][idx] = data[k][:, 0]
+            else:
+                f[k][idx] = data[k]
+
+    # Write error samples
+    if has_samples:
+        with h5py.File(result["samples_cache_file"], "r+") as f:
+            f.attrs["col_order"] = col_order
+            for k in data:
+                if data[k].ndim >= 2:
+                    # Take error samples (indices 1: along sample axis)
+                    f[k][idx] = data[k][:, 1:]
+                else:
+                    # Scalar columns (e.g. id) — same in both files
+                    f[k][idx] = data[k]
+
+
+def prepare_data_and_cache(
     source_file,
     overwrite=False,
     id_colname=None,
     dist_colname=None,
+    dist_err_colname=None,
     rv_colname=None,
-    potential_filename=None,
-    galcen_filename=None,
-    use_staeckel=False,
+    rv_err_colname=None,
+    N_error_samples=0,
+    cache_subdir=".",
 ):
+    logger.debug(f"Starting file {source_file!s}...")
 
-    logger.debug(f"Starting file {source_file}...")
-
-    cache_path = pathlib.Path(__file__).parent / "../cache"
-    cache_path = cache_path.resolve()
-    cache_path.mkdir(exist_ok=True)
+    cache_path = (pathlib.Path(__file__).parent / "../cache" / cache_subdir).resolve()
+    cache_path.mkdir(parents=True, exist_ok=True)
 
     source_file = pathlib.Path(source_file).resolve()
-
-    # Global parameters
-
-    if potential_filename is None:
-        mw = gp.MilkyWayPotential()
-        potential_name = "MilkyWayPotential"
-    elif potential_filename.suffix in [".pickle", ".pkl"]:
-        with open(potential_filename, "rb") as f:
-            H = pickle.load(f)
-        potential_name = potential_filename.parts[-1].split(".")[0]
-    elif potential_filename.suffix in [".yml", ".yaml"]:
-        mw = gp.load(potential_filename)
-        potential_name = potential_filename.name.split(".")[0]
-    else:
-        raise ValueError("Unknown potential file type")
-
-    H = gp.Hamiltonian(mw)
-
-    if galcen_filename is None:
-        gc_frame = coord.Galactocentric(
-            galcen_distance=8.275 * u.kpc, galcen_v_sun=[8.4, 251.8, 8.4] * u.km / u.s
-        )
-    else:
-        with open(galcen_filename, "rb") as f:
-            gc_frame = pickle.load(f)
-
-    if use_staeckel:
-        worker = worker_staeckel
-        act_name = "staeckel"
-    else:
-        worker = worker_o2gf
-        act_name = "o2gf"
+    if not source_file.exists():
+        raise IOError(f"Source data file {source_file!s} does not exist")
 
     source_name = source_file.name.split(".")[0]
-    cache_file = cache_path / f"{source_name}-{potential_name}-{act_name}.hdf5"
-    logger.debug(f"Writing to cache file {cache_file}".format(cache_file))
 
-    galcen_cache_file = (
-        cache_path / f"{source_name}-{potential_name}-{act_name}.galcen.pkl"
-    )
-    with open(galcen_cache_file, "wb") as f:
-        pickle.dump(gc_frame, f)
-
-    # Load the source data table:
-    g = GaiaData(at.QTable.read(source_file))
-
-    mask = np.ones(len(g), dtype=bool)
-    if id_colname is None:  # assumes gaia
+    if id_colname is None:  # NOTE: assumes gaia
         id_colname = "source_id"
-        ids = g.source_id.astype("i8")
-    else:
-        ids = g.data[id_colname]
 
-    if dist_colname is None:  # assumes gaia
-        dist = coord.Distance(parallax=g.parallax, allow_negative=True)
-    else:
-        dist = g.data[dist_colname]
-        
-    mask &= np.isfinite(dist)
-    mask &= dist > 0
-
-    if rv_colname is None:  # assumes gaia
-        if hasattr(g, "radial_velocity"):
-            rv = g.radial_velocity
-        elif hasattr(g, "dr2_radial_velocity"):
-            rv = g.dr2_radial_velocity
-        else:
-            raise ValueError("Invalid radial velocity column or dataset")
-    else:
-        rv = g.data[rv_colname]
-    mask &= np.isfinite(rv)
-
-    if not hasattr(dist, "unit") or dist.unit == u.one or dist.unit is None:
-        logger.warning("No distance unit specified in table - assuming kpc")
-        dist = dist * u.kpc
-
-    if not hasattr(rv, "unit") or rv.unit == u.one or rv.unit is None:
-        logger.warning("No RV unit specified in table - assuming km/s")
-        rv = rv * u.km / u.s
-
-    # Get coordinates, and only keep good values:
-    if ~np.all(mask):
-        logger.warning(f"Filtering {mask.sum()} bad distance or RV values")
-
-    c = g[mask].get_skycoord(
-        distance=u.Quantity(dist[mask]), radial_velocity=u.Quantity(rv[mask])
+    dist_colname = "parallax" if dist_colname is None else dist_colname
+    dist_err_colname = (
+        "parallax_error" if dist_err_colname is None else dist_err_colname
     )
-    ids = ids[mask]
 
-    galcen = c.transform_to(gc_frame)
-    logger.debug("Data loaded...")
+    rv_colname = "radial_velocity" if rv_colname is None else rv_colname
+    rv_err_colname = (
+        "radial_velocity_error" if rv_err_colname is None else rv_err_colname
+    )
 
-    Nstars = len(c)
-
-    # Column metadata: map names to shapes
-    meta = {
-        id_colname: {
-            "shape": (Nstars,),
-            "dtype": g.data[id_colname].dtype,
-            "fillvalue": None,
-        },
-        "xyz": {"shape": (Nstars, 3), "unit": u.kpc},
-        "vxyz": {"shape": (Nstars, 3), "unit": u.km / u.s},
-        # Frequencies, actions, and angles computed with Sanders & Binney
-        "freqs": {"shape": (Nstars, 3), "unit": u.rad / u.Gyr},
-        "actions": {"shape": (Nstars, 3), "unit": u.kpc * u.km / u.s},
-        "angles": {"shape": (Nstars, 3), "unit": u.rad},
-        # Orbit parameters:
-        "R_guide": {"shape": (Nstars,), "unit": u.kpc},
-        "z_max": {"shape": (Nstars,), "unit": u.kpc},
-        "r_per": {"shape": (Nstars,), "unit": u.kpc},
-        "r_apo": {"shape": (Nstars,), "unit": u.kpc},
-        "ecc": {"shape": (Nstars,), "unit": u.one},
-        "L": {"shape": (Nstars, 3), "unit": u.kpc * u.km / u.s},
-        "E": {"shape": (Nstars,), "unit": (u.km / u.s) ** 2},
+    # Column names for things that may have been provided by other surveys:
+    colnames = {
+        "id": id_colname,
+        "rv": rv_colname,
+        "rv_err": rv_err_colname,
+        "dist": dist_colname,
+        "dist_err": dist_err_colname,
     }
 
-    # Make sure output file exists
-    if not cache_file.exists() or overwrite:
-        with h5py.File(cache_file, "w") as f:
-            for name, info in meta.items():
+    # Any format astropy can read (FITS, HDF5, parquet via pyarrow, ...). Read once on
+    # the master; workers get slices. Plain Table, not QTable: masked Quantity columns
+    # can't be pickled for MPI.
+    # Keep only columns pyia uses (Gaia astrometry, errors, correlations) and ours: less
+    # I/O, faster per-row slicing, and unused columns with types astropy can't read
+    # (e.g. dictionary-encoded strings in parquet) are never touched.
+    coords = [
+        "ra",
+        "dec",
+        "parallax",
+        "pmra",
+        "pmdec",
+        colnames["dist"],
+        colnames["rv"],
+    ]
+    keep = {*colnames.values(), "ref_epoch", *coords}
+    keep |= {f"{c}_error" for c in coords}
+    keep |= {f"{a}_{b}_corr" for a, b in itertools.permutations(coords, 2)}
+    read_kw = {"include_names": keep} if source_file.suffix == ".parquet" else {}
+    source_tbl = at.Table.read(source_file, **read_kw)
+    source_tbl = source_tbl[[c for c in source_tbl.colnames if c in keep]]
+    Nstars = len(source_tbl)
+    id_dtype = source_tbl[id_colname].dtype
+
+    # Column metadata: map names to shapes
+    # The internal data model used by batch_worker always includes the sample
+    # dimension when N_error_samples > 0 (catalog value + samples together).
+    # Two separate output files are created: one for catalog values (scalar per
+    # star) and one for error samples (array-valued per star).
+    if N_error_samples > 0:
+        internal_base_shape = (Nstars, 1 + N_error_samples)
+        catalog_base_shape = (Nstars,)
+        samples_base_shape = (Nstars, N_error_samples)
+    else:
+        internal_base_shape = (Nstars,)
+        catalog_base_shape = (Nstars,)
+        samples_base_shape = None
+
+    def _make_data_model(base_shape):
+        return {
+            id_colname: {
+                "shape": (Nstars,),
+                "dtype": id_dtype,
+                "fillvalue": None,
+            },
+            "xyz": {"shape": base_shape + (3,), "unit": u.kpc},
+            "vxyz": {"shape": base_shape + (3,), "unit": u.km / u.s},
+            # Frequencies, actions, and angles:
+            "freqs": {"shape": base_shape + (3,), "unit": u.rad / u.Gyr},
+            "actions": {"shape": base_shape + (3,), "unit": u.kpc * u.km / u.s},
+            "angles": {"shape": base_shape + (3,), "unit": u.rad},
+            # Orbit parameters:
+            "R_guide": {"shape": base_shape, "unit": u.kpc},
+            "z_max": {"shape": base_shape, "unit": u.kpc},
+            "r_per": {"shape": base_shape, "unit": u.kpc},
+            "r_apo": {"shape": base_shape, "unit": u.kpc},
+            "ecc": {"shape": base_shape, "unit": u.one},
+            "L": {"shape": base_shape + (3,), "unit": u.kpc * u.km / u.s},
+            "E": {"shape": base_shape, "unit": (u.km / u.s) ** 2},
+            "flags": {"shape": base_shape, "dtype": "i4", "fillvalue": -1},
+        }
+
+    # Internal model used by batch_worker (combined catalog + samples)
+    data_model = _make_data_model(internal_base_shape)
+    logger.debug(f"Data model: {data_model!s}")
+
+    # Catalog output file
+    catalog_cache_file = cache_path / f"{source_name}-actions.hdf5"
+    catalog_data_model = _make_data_model(catalog_base_shape)
+
+    # Samples output file (only when error samples are requested)
+    if N_error_samples > 0:
+        samples_cache_file = cache_path / f"{source_name}-actions-err.hdf5"
+        samples_data_model = _make_data_model(samples_base_shape)
+    else:
+        samples_cache_file = None
+        samples_data_model = None
+
+    def _init_cache_file(path, model):
+        with h5py.File(path, "w") as f:
+            for name, info in model.items():
                 d = f.create_dataset(
                     name,
                     shape=info["shape"],
@@ -371,43 +386,135 @@ def main(
                 if "unit" in info:
                     d.attrs["unit"] = str(info["unit"])
 
+    # Cache files are named after the input file, so two inputs with the same name
+    # (e.g. DR3 and DR4 fragments) would silently share and "resume" each other's cache
+    if catalog_cache_file.exists():
+        with h5py.File(catalog_cache_file, "r") as f:
+            cached_source = f.attrs.get("source_file", str(source_file))
+        if cached_source != str(source_file):
+            msg = (
+                f"Cache file {catalog_cache_file!s} was made from {cached_source}, not "
+                f"{source_file!s}. Rename the input or delete the cache file."
+            )
+            raise ValueError(msg)
+
+    # Make sure output files exist
+    if not catalog_cache_file.exists() or overwrite:
+        _init_cache_file(catalog_cache_file, catalog_data_model)
+    logger.debug(f"Catalog cache file at {catalog_cache_file!s}")
+
+    if samples_cache_file is not None:
+        if not samples_cache_file.exists() or overwrite:
+            _init_cache_file(samples_cache_file, samples_data_model)
+        logger.debug(f"Samples cache file at {samples_cache_file!s}")
+
     # If path exists, see what indices are not already done
-    with h5py.File(cache_file, "r") as f:
-        i1 = np.all(np.isnan(f["freqs"][:]), axis=1)
-        i2 = np.isnan(f["ecc"][:])
-        todo_idx = np.where(i1 & i2)[0]
+    with h5py.File(catalog_cache_file, "r") as f:
+        flags = f["flags"][:]
+        todo_idx = np.where(flags == -1)[0]
 
-    logger.info(f"{len(todo_idx)} left to process")
+    logger.info(f"{len(todo_idx)} sources left to process")
 
-    n_batches = min(16 * max(1, pool.size - 1), len(todo_idx))
-    tasks = batch_tasks(
-        n_batches=n_batches,
-        arr=todo_idx,
-        args=(galcen, meta, H.potential, H.frame, cache_file, id_colname, ids),
+    return {
+        "source_file": source_file,
+        "source_tbl": source_tbl,
+        "catalog_cache_file": catalog_cache_file,
+        "samples_cache_file": samples_cache_file,
+        "todo_idx": todo_idx,
+        "data_model": data_model,
+        "colnames": colnames,
+    }
+
+
+def run_batches(
+    source_file,
+    source_tbl,
+    catalog_cache_file,
+    samples_cache_file,
+    todo_idx,
+    data_model,
+    colnames,
+    rng,
+    pool=None,
+    pending=None,
+    batch_size=1000,
+):
+    """Submit batches for one source file. Results are written after each batch, so a
+    killed job can resume. ``pending`` is shared across files so that at most
+    ``2 * pool.num_workers`` batches are queued (bounds master memory for many-file
+    inputs, e.g. fragmented parquet)."""
+    # TODO: allow user to customize these?
+    gala_potential = gp.MilkyWayPotential(version="v2")
+    galcen_frame = coord.Galactocentric(
+        galcen_distance=8.275 * u.kpc, galcen_v_sun=[8.4, 251.8, 8.4] * u.km / u.s
     )
-    for r in pool.map(worker, tasks, callback=callback):
-        pass
 
-    pool.close()
-    sys.exit(0)
+    # Write metadata to both output files
+    meta_attrs = {
+        "source_file": str(source_file),
+        "action_method": "gala.dynamics.find_actions_staeckel_fudge",
+        "staeckel_delta": "median along integrated orbit",
+        "gala_version": gala.__version__,
+        "gala_potential": json.dumps(gp.io.to_dict(gala_potential)),
+        "galcen_distance_kpc": galcen_frame.galcen_distance.to_value(u.kpc),
+        "galcen_v_sun_kms": galcen_frame.galcen_v_sun.d_xyz.to_value(u.km / u.s),
+    }
+    for cache_file in [catalog_cache_file, samples_cache_file]:
+        if cache_file is None:
+            continue
+        with h5py.File(cache_file, "r+") as f:
+            for attr_k, attr_v in meta_attrs.items():
+                f.attrs[attr_k] = attr_v
+
+    n_batches = int(np.ceil(len(todo_idx) / batch_size))
+    rngs = rng.spawn(n_batches)  # independent streams across batches and files
+
+    for i in range(n_batches):
+        logger.debug(
+            f"Submitting batch {i} of {n_batches - 1} with {batch_size} sources"
+        )
+        source_data_idx = todo_idx[i * batch_size : (i + 1) * batch_size]
+        if len(source_data_idx) == 0:
+            break
+
+        worker_kw = dict(
+            source_tbl=source_tbl[source_data_idx],
+            data_model=data_model,
+            gala_potential=gala_potential,
+            galcen_frame=galcen_frame,
+            catalog_cache_file=catalog_cache_file,
+            samples_cache_file=samples_cache_file,
+            colnames=colnames,
+            rng=rngs[i],
+        )
+
+        if pool is not None:
+            if len(pending) >= 2 * pool.num_workers:
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                pending -= done
+            result = pool.submit(
+                batch_worker,
+                source_data_idx,
+                **worker_kw,
+            )
+            result.add_done_callback(batch_callback)
+            pending.add(result)
+        else:
+            result = batch_worker(
+                source_data_idx,
+                **worker_kw,
+            )
+            batch_callback(result)
 
 
 if __name__ == "__main__":
-    from threadpoolctl import threadpool_limits
-
     from argparse import ArgumentParser
+
+    from threadpoolctl import threadpool_limits
 
     parser = ArgumentParser(description="")
 
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument(
-        "--nprocs",
-        dest="n_procs",
-        default=1,
-        type=int,
-        help="Number of processes (uses " "multiprocessing).",
-    )
-    group.add_argument(
+    parser.add_argument(
         "--mpi",
         dest="mpi",
         default=False,
@@ -415,7 +522,15 @@ if __name__ == "__main__":
         help="Run with MPI.",
     )
 
-    parser.add_argument("-f", "--file", dest="source_file", required=True)
+    parser.add_argument(
+        "-f",
+        "--file",
+        dest="source_files",
+        nargs="+",
+        required=True,
+        help="One or more source tables, or glob patterns (quote them; ** recurses). "
+        "Each file gets its own output files under cache/.",
+    )
     parser.add_argument(
         "-o",
         "--overwrite",
@@ -431,21 +546,27 @@ if __name__ == "__main__":
         help="Verbose mode.",
     )
 
-    parser.add_argument(
-        "--staeckel",
-        dest="use_staeckel",
-        default=False,
-        action="store_true",
-        help="Use the Staeckel Fudge action solver from Galpy.",
-    )
-
+    # Data column names:
     parser.add_argument("--id-col", dest="id_colname", default=None)
     parser.add_argument("--dist-col", dest="dist_colname", default=None)
+    parser.add_argument("--dist-err-col", dest="dist_err_colname", default=None)
     parser.add_argument("--rv-col", dest="rv_colname", default=None)
+    parser.add_argument("--rv-err-col", dest="rv_err_colname", default=None)
 
-    parser.add_argument("-p", "--potential", dest="potential_filename", default=None)
+    # Controls whether to generate error samples:
+    parser.add_argument(
+        "--n-error-samples", dest="N_error_samples", default=0, type=int
+    )
 
-    parser.add_argument("-g", "--galcen", dest="galcen_filename", default=None)
+    # Random number seed:
+    parser.add_argument("--seed", dest="seed", default=None, type=int)
+    parser.add_argument(
+        "--batch-size",
+        dest="batch_size",
+        default=1000,
+        type=int,
+        help="Sources per batch; results are written to disk after each batch.",
+    )
 
     args = parser.parse_args()
 
@@ -454,35 +575,43 @@ if __name__ == "__main__":
     else:
         logger.setLevel(logging.INFO)
 
-    # deal with multiproc:
     if args.mpi:
-        from schwimmbad.mpi import MPIPool
+        from mpi4py.futures import MPIPoolExecutor
 
-        Pool = MPIPool
-        kw = dict()
-    elif args.n_procs > 1:
-        from schwimmbad import MultiPool
-
-        Pool = MultiPool
-        kw = dict(processes=args.n_procs)
+        pool_ctx = MPIPoolExecutor()
     else:
-        from schwimmbad import SerialPool
+        logger.info("Running in serial mode")
+        pool_ctx = contextlib.nullcontext()
 
-        Pool = SerialPool
-        kw = dict()
-    Pool = Pool
-    Pool_kwargs = kw
+    # Expand globs here too, so a quoted pattern avoids huge command lines (mpirun)
+    source_files = [
+        pathlib.Path(p).resolve()
+        for f in args.source_files
+        for p in sorted(glob.glob(os.path.expanduser(f), recursive=True)) or [f]
+    ]
+    # Outputs mirror the input tree below the inputs' common directory, so files with
+    # the same name in different directories (e.g. region=*/sector_*/) don't collide
+    root = os.path.commonpath([p.parent for p in source_files])
 
-    with threadpool_limits(limits=1, user_api="blas"):
-        with Pool(**Pool_kwargs) as pool:
-            main(
-                pool,
-                args.source_file,
+    rng = np.random.default_rng(args.seed)
+    pending = set()
+    with threadpool_limits(limits=1, user_api="blas"), pool_ctx as pool:
+        for source_file in source_files:
+            config = prepare_data_and_cache(
+                source_file,
                 overwrite=args.overwrite,
                 id_colname=args.id_colname,
                 dist_colname=args.dist_colname,
+                dist_err_colname=args.dist_err_colname,
                 rv_colname=args.rv_colname,
-                potential_filename=pathlib.Path(args.potential_filename),
-                galcen_filename=args.galcen_filename,
-                use_staeckel=args.use_staeckel,
+                rv_err_colname=args.rv_err_colname,
+                N_error_samples=args.N_error_samples,
+                cache_subdir=source_file.parent.relative_to(root),
+            )
+            run_batches(
+                **config,
+                rng=rng,
+                pool=pool,
+                pending=pending,
+                batch_size=args.batch_size,
             )
