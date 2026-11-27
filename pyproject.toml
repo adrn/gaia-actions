@@ -7,10 +7,12 @@ requires-python = ">=3.12.9"
 dependencies = [
     "astropy>=7.1.1",
     "gala @ git+https://github.com/adrn/gala.git",
+    "h5py>=3.16.0",
     "ipykernel>=7.1.0",
     "jupyter-client>=8.6.3",
     "matplotlib>=3.10.7",
     "numpy>=2.3.4",
+    "pyarrow>=26.0.1",
     "pyia>=1.4.1",
     "threadpoolctl>=3.6.0",
 ]
