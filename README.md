@@ -22,8 +22,11 @@ input's path below the common directory of all inputs (e.g.
 `--rv-col`, etc. Results are written after every `--batch-size` sources; rerunning
 without `-o` resumes from unprocessed rows.
 
-gala must be built with GSL (e.g. `module load gsl` on the cluster before installing),
-and `mpi4py` must be built against the cluster's MPI.
+gala must be built with GSL (e.g. `module load gsl` on the cluster before installing).
+`mpi4py` is not a dependency: on the cluster, make the venv from the `python-mpi`
+module's Python with `uv venv --system-site-packages --python "$(which python)"`, then
+`uv sync` (see `mpi/run-rusty.sh`). There's deliberately no `.python-version` pin: with
+one, `uv sync`/`uv run` would replace that venv and drop the system `mpi4py`.
 
 ## Output flag values
 

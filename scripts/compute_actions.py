@@ -596,6 +596,8 @@ if __name__ == "__main__":
     rng = np.random.default_rng(args.seed)
     pending = set()
     with threadpool_limits(limits=1, user_api="blas"), pool_ctx as pool:
+        if pool is not None:
+            logger.info(f"Running with MPI: {pool.num_workers} workers")
         for source_file in source_files:
             config = prepare_data_and_cache(
                 source_file,
