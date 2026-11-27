@@ -1,18 +1,14 @@
-#!/bin/bash
+#!/bin/zsh -l
 #SBATCH -J actions
 #SBATCH -o logs/actions.o%j
 #SBATCH -e logs/actions.e%j
-#SBATCH -N 12
+#SBATCH -N 6
 #SBATCH -t 36:00:00
 #SBATCH -p cca
-# --constraint=rome
-
-source ~/.bash_profile
+#SBATCH --constraint=rome
 
 cd /mnt/ceph/users/apricewhelan/projects/gaia-actions/scripts
-
-# init_conda
-init_env
+source ../.venv/bin/activate
 
 date
 
@@ -35,10 +31,17 @@ date
 # --id-col=source_id -p ../potentials/MilkyWayPotential2022.yml
 
 # Vedant: DR3 Bailer-Jones distances
-mpirun python compute_actions.py -v --mpi --staeckel \
-    -f ../data/a23_tab2_bjcoords.h5 \
-    --id-col=source_id \
-    -p ../potentials/MilkyWayPotential2022.yml \
-    --dist-col=r_med_geo_kpc
+# mpirun python compute_actions.py -v --mpi --staeckel \
+#     -f ../data/a23_tab2_bjcoords.h5 \
+#     --id-col=source_id \
+#     -p ../potentials/MilkyWayPotential2022.yml \
+#     --dist-col=r_med_geo_kpc
+
+# 2026-07-24
+mpirun python -m mpi4py.futures compute_actions_agama.py -v --mpi \
+      -f ~/data/Gaia/DR3/dr3-rv-all-partial.fits \
+      --id-col=source_id \
+      --n-error-samples=16 \
+      -o
 
 date
