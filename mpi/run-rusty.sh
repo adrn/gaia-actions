@@ -52,8 +52,11 @@ date
 # srun, not mpirun: the openmpi-5.0.10 module doesn't put prted (the per-node daemon
 # mpirun launches via srun) on PATH, so mpirun fails with "execve(): prted: No such
 # file or directory". Direct launch over PMIx skips prted.
-# Optional first argument overrides the input, e.g. for a quick test:
-#   sbatch -N 2 --ntasks-per-node=4 -t 00:20:00 run-rusty.sh ~/data/small-test.fits
+# Extra arguments are appended and override the options above (last one wins), e.g.
+# for a quick test that doesn't write into the DR4 output directory:
+#   sbatch -N 2 --ntasks-per-node=4 -t 00:20:00 run-rusty.sh \
+#       -f ~/data/small-test.fits --cache-dir cache/test
 srun --mpi=pmix .venv/bin/python -m mpi4py.futures scripts/compute_actions.py -v --mpi \
-    -f "${1:-/mnt/ceph/users/gaia/dr4/GaiaSourceWithRv/data/region=*/sector_*/*.parquet}"
+    -f "/mnt/ceph/users/gaia/dr4/GaiaSourceWithRv/data/region=*/sector_*/*.parquet" \
+    --cache-dir cache/GaiaSourceWithRv "$@"
 

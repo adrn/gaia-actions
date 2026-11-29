@@ -22,7 +22,7 @@ import numpy as np
 from pyia import GaiaData
 
 logger = logging.getLogger(__name__)
-logging.basicConfig()
+logging.basicConfig(format="%(asctime)s %(levelname)s: %(message)s")
 
 
 def batch_worker(
@@ -227,8 +227,6 @@ def batch_callback(future):
     col_order = list(data.keys())
     has_samples = result["samples_cache_file"] is not None
 
-    logger.debug(f"Writing block {idx[0]}-{idx[-1]} to cache file(s)")
-
     # Write catalog values
     with h5py.File(result["catalog_cache_file"], "r+") as f:
         f.attrs["col_order"] = col_order
@@ -238,6 +236,13 @@ def batch_callback(future):
                 f[k][idx] = data[k][:, 0]
             else:
                 f[k][idx] = data[k]
+        n_rows = len(f["flags"])
+
+    flags = data["flags"][:, 0] if has_samples else data["flags"]
+    logger.info(
+        f"Wrote rows {idx[0]}-{idx[-1]} of {n_rows} ({np.sum(flags == 0)}/{len(idx)} ok)"
+        f" to {result['catalog_cache_file']}"
+    )
 
     # Write error samples
     if has_samples:
@@ -254,6 +259,7 @@ def batch_callback(future):
 
 def prepare_data_and_cache(
     source_file,
+    cache_path,
     overwrite=False,
     id_colname=None,
     dist_colname=None,
@@ -261,11 +267,10 @@ def prepare_data_and_cache(
     rv_colname=None,
     rv_err_colname=None,
     N_error_samples=0,
-    cache_subdir=".",
 ):
     logger.debug(f"Starting file {source_file!s}...")
 
-    cache_path = (pathlib.Path(__file__).parent / "../cache" / cache_subdir).resolve()
+    cache_path = pathlib.Path(cache_path).resolve()
     cache_path.mkdir(parents=True, exist_ok=True)
 
     source_file = pathlib.Path(source_file).resolve()
@@ -546,6 +551,15 @@ if __name__ == "__main__":
         help="Verbose mode.",
     )
 
+    parser.add_argument(
+        "--cache-dir",
+        dest="cache_dir",
+        type=pathlib.Path,
+        default=pathlib.Path(__file__).resolve().parent.parent / "cache",
+        help="Output directory (default: cache/ in this repo). Outputs mirror the "
+        "input files' directory structure below it.",
+    )
+
     # Data column names:
     parser.add_argument("--id-col", dest="id_colname", default=None)
     parser.add_argument("--dist-col", dest="dist_colname", default=None)
@@ -589,16 +603,20 @@ if __name__ == "__main__":
         for f in args.source_files
         for p in sorted(glob.glob(os.path.expanduser(f), recursive=True)) or [f]
     ]
-    # Outputs mirror the input tree below the inputs' common directory, so files with
-    # the same name in different directories (e.g. region=*/sector_*/) don't collide
+    # Outputs mirror the input tree below the inputs' common directory (inside
+    # --cache-dir), so files with the same name in different directories (e.g.
+    # region=*/sector_*/) don't collide
     root = os.path.commonpath([p.parent for p in source_files])
+    logger.info(f"Found {len(source_files)} input file(s) under {root}")
 
     rng = np.random.default_rng(args.seed)
     pending = set()
     with threadpool_limits(limits=1, user_api="blas"), pool_ctx as pool:
         if pool is not None:
+            logger.info("Waiting for MPI workers to start...")
             logger.info(f"Running with MPI: {pool.num_workers} workers")
-        for source_file in source_files:
+        for i, source_file in enumerate(source_files):
+            logger.info(f"File {i + 1}/{len(source_files)}: {source_file}")
             config = prepare_data_and_cache(
                 source_file,
                 overwrite=args.overwrite,
@@ -608,7 +626,7 @@ if __name__ == "__main__":
                 rv_colname=args.rv_colname,
                 rv_err_colname=args.rv_err_colname,
                 N_error_samples=args.N_error_samples,
-                cache_subdir=source_file.parent.relative_to(root),
+                cache_path=args.cache_dir / source_file.parent.relative_to(root),
             )
             run_batches(
                 **config,
@@ -617,3 +635,5 @@ if __name__ == "__main__":
                 pending=pending,
                 batch_size=args.batch_size,
             )
+        if pool is not None:
+            logger.info("All batches submitted; waiting for the last ones to finish")

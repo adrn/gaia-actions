@@ -15,9 +15,10 @@ mpiexec -n <N> python -m mpi4py.futures compute_actions.py --mpi \
 short; `**` recurses) in any format `astropy.table.Table.read` understands (FITS,
 HDF5, parquet, ...). Only the columns pyia needs are read. Each input file gets its
 own `<name>-actions.hdf5` (and `-actions-err.hdf5` with error samples), where `<name>`
-is the file name up to the first `.`, in a directory under `cache/` that mirrors the
-input's path below the common directory of all inputs (e.g.
-`cache/region=0213/sector_001/`). Column names default to Gaia `gaia_source` names (`source_id`, `parallax`,
+is the file name up to the first `.`, in a directory under `--cache-dir` (default
+`cache/`) that mirrors the input's path below the common directory of all inputs (e.g.
+`--cache-dir cache/GaiaSourceWithRv` gives `cache/GaiaSourceWithRv/region=0213/sector_001/`).
+Column names default to Gaia `gaia_source` names (`source_id`, `parallax`,
 `radial_velocity`, ...) and can be overridden with `--id-col`, `--dist-col`,
 `--rv-col`, etc. Results are written after every `--batch-size` sources; rerunning
 without `-o` resumes from unprocessed rows.
