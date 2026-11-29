@@ -3,13 +3,15 @@
 #SBATCH -o logs/actions.o%j
 #SBATCH -e logs/actions.e%j
 #SBATCH -N 12
-#SBATCH -t 36:00:00
+#SBATCH -t 24:00:00
 #SBATCH -p cca
-# --constraint=rome
+#SBATCH --constraint=rome
+#SBATCH --ntasks-per-node=128
+# NOTE: need to specify ntasks for srun
 
-cd /mnt/ceph/users/apricewhelan/projects/gaia-actions/scripts
+cd /mnt/ceph/users/apricewhelan/projects/gaia-actions/
 source ~/.zshrc
-source ../.venv/bin/activate
+source .venv/bin/activate
 
 date
 
@@ -47,6 +49,11 @@ date
 
 # DR4: gala Staeckel fudge, MilkyWayPotential v2. Rerun without -o to resume.
 # -m mpi4py.futures: rank 0 runs the script, all other ranks are pool workers.
-mpirun .venv/bin/python -m mpi4py.futures scripts/compute_actions.py -v --mpi \
-    -f "/mnt/ceph/users/gaia/dr4/GaiaSourceWithRv/data/region=*/sector_*/*.parquet"
+# srun, not mpirun: the openmpi-5.0.10 module doesn't put prted (the per-node daemon
+# mpirun launches via srun) on PATH, so mpirun fails with "execve(): prted: No such
+# file or directory". Direct launch over PMIx skips prted.
+# Optional first argument overrides the input, e.g. for a quick test:
+#   sbatch -N 2 --ntasks-per-node=4 -t 00:20:00 run-rusty.sh ~/data/small-test.fits
+srun --mpi=pmix .venv/bin/python -m mpi4py.futures scripts/compute_actions.py -v --mpi \
+    -f "${1:-/mnt/ceph/users/gaia/dr4/GaiaSourceWithRv/data/region=*/sector_*/*.parquet}"
 
