@@ -1,20 +1,18 @@
 """Combine the per-file outputs of compute_actions.py (e.g. one per DR4 fragment) into
-one HDF5 file of virtual datasets: same columns, rows of all fragments concatenated in
-sorted path order. No data are copied, so it takes seconds and stays current if the
-fragments are rerun/resumed (rows not yet processed have flags == -1). The fragments
-are referenced by paths relative to the combined file, so move the directory as a whole.
+one standalone HDF5 file: same columns, units, and metadata, with the rows of all
+fragments copied in sorted path order. Copies one fragment at a time, so memory use is
+one fragment's worth. Run it after the job finishes: unprocessed rows (flags == -1)
+are copied as they are, and the count is printed.
 
     python combine_actions.py cache/GaiaSourceWithRv
     -> cache/GaiaSourceWithRv/GaiaSourceWithRv-actions.hdf5 (+ -actions-err.hdf5)
-
-Each dataset's `.virtual_sources()` maps row ranges back to fragment files.
 """
 
 import argparse
-import os
 import pathlib
 
 import h5py
+import numpy as np
 
 
 def combine(cache_dir, suffix):
@@ -28,21 +26,32 @@ def combine(cache_dir, suffix):
         with h5py.File(path, "r") as f:
             lengths.append(len(f["flags"]))
 
-    with h5py.File(files[0], "r") as f0, h5py.File(out, "w") as f_out:
-        f_out.attrs.update({k: v for k, v in f0.attrs.items() if k != "source_file"})
-        for name, d0 in f0.items():
-            tail = d0.shape[1:]
-            layout = h5py.VirtualLayout(shape=(sum(lengths), *tail), dtype=d0.dtype)
-            start = 0
-            for path, n in zip(files, lengths):
-                if n == 0:
-                    continue
-                rel = os.path.relpath(path, cache_dir)
-                layout[start : start + n] = h5py.VirtualSource(rel, name, (n, *tail))
-                start += n
-            d = f_out.create_virtual_dataset(name, layout, fillvalue=d0.fillvalue)
-            d.attrs.update(d0.attrs)
-    return out, len(files), sum(lengths)
+    with h5py.File(out, "w") as f_out:
+        with h5py.File(files[0], "r") as f0:
+            f_out.attrs.update(
+                {k: v for k, v in f0.attrs.items() if k != "source_file"}
+            )
+            for name, d0 in f0.items():
+                d = f_out.create_dataset(
+                    name,
+                    shape=(sum(lengths), *d0.shape[1:]),
+                    dtype=d0.dtype,
+                    fillvalue=d0.fillvalue,
+                )
+                d.attrs.update(d0.attrs)
+
+        start = n_todo = 0
+        for i, (path, n) in enumerate(zip(files, lengths)):
+            with h5py.File(path, "r") as f:
+                for name in f_out:
+                    f_out[name][start : start + n] = f[name][:]
+                flags = f["flags"][:]
+            n_todo += np.sum((flags if flags.ndim == 1 else flags[:, 0]) == -1)
+            start += n
+            if (i + 1) % 100 == 0:
+                print(f"  copied {i + 1}/{len(files)} files", flush=True)
+
+    return out, len(files), start, n_todo
 
 
 if __name__ == "__main__":
@@ -52,4 +61,4 @@ if __name__ == "__main__":
 
     for suffix in ["-actions.hdf5", "-actions-err.hdf5"]:
         if result := combine(args.cache_dir.resolve(), suffix):
-            print("Wrote {} ({} files, {} rows)".format(*result))
+            print("Wrote {} ({} files, {} rows, {} unprocessed)".format(*result))

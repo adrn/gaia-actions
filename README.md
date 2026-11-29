@@ -25,8 +25,8 @@ without `-o` resumes from unprocessed rows.
 
 `python combine_actions.py cache/GaiaSourceWithRv` writes
 `cache/GaiaSourceWithRv/GaiaSourceWithRv-actions.hdf5` (and `-actions-err.hdf5`):
-every fragment's rows in one file, as HDF5 virtual datasets that point at the fragments
-(nothing is copied, so keep the directory together).
+every fragment's rows copied into one standalone file (for distribution; run it after
+the job finishes).
 
 gala must be built with GSL (e.g. `module load gsl` on the cluster before installing).
 `mpi4py` is not a dependency: on the cluster, make the venv from the `python-mpi`
