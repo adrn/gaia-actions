@@ -612,9 +612,6 @@ if __name__ == "__main__":
     rng = np.random.default_rng(args.seed)
     pending = set()
     with threadpool_limits(limits=1, user_api="blas"), pool_ctx as pool:
-        if pool is not None:
-            logger.info("Waiting for MPI workers to start...")
-            logger.info(f"Running with MPI: {pool.num_workers} workers")
         for i, source_file in enumerate(source_files):
             logger.info(f"File {i + 1}/{len(source_files)}: {source_file}")
             config = prepare_data_and_cache(
@@ -628,6 +625,15 @@ if __name__ == "__main__":
                 N_error_samples=args.N_error_samples,
                 cache_path=args.cache_dir / source_file.parent.relative_to(root),
             )
+            if i == 0 and pool is not None:
+                # The pool starts lazily, here: each worker imports this script
+                # (astropy, gala, ...), which takes minutes with ~1500 ranks on a shared
+                # filesystem. Reading the first file before that makes data problems
+                # fail in seconds (and exit without starting the workers).
+                logger.info(
+                    "Waiting for MPI workers to start (each imports this script)"
+                )
+                logger.info(f"Running with MPI: {pool.num_workers} workers")
             run_batches(
                 **config,
                 rng=rng,
